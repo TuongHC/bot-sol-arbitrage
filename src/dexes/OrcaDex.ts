@@ -209,67 +209,26 @@ export class OrcaDex extends BaseDex {
             }
 
             this.logInfo('Processing websocket update with fresh account data', poolInfo.id);
-            
-            // Parse directly from fresh account buffer to avoid SDK caching
-            if (accountInfo.data.length < 80) {
-                this.logWarning('Websocket account data too short', poolInfo.id);
+            // Use SDK parse path for accurate sqrtPrice and consistent pricing
+            const parsed: any = ParsableWhirlpool.parse(poolInfo.poolId, accountInfo as any);
+            if (!parsed) {
+                this.logWarning('Failed to parse whirlpool account from websocket data', poolInfo.id);
                 return;
             }
-            
-            // Extract sqrtPrice from fresh account data (offset 64-80)
-            const sqrtPriceLE = accountInfo.data.slice(64, 80);
-            const sqrtPriceBN = new BN(sqrtPriceLE, 'le');
-            
-            this.logInfo(`Websocket raw sqrtPrice: ${sqrtPriceBN.toString()}`, poolInfo.id);
-            
-            // Try decoding sqrtPrice from multiple offsets to avoid layout drift
-            const calcFromOffset = (offset: number) => {
-                const le = accountInfo.data.slice(offset, offset + 16);
-                const bn = new BN(le, 'le');
-                const sqrtPriceDecimal = new Decimal(bn.toString());
-                const Q64 = new Decimal(2).pow(64);
-                const sqrtPriceFloat = sqrtPriceDecimal.div(Q64);
-                const priceSquared = sqrtPriceFloat.pow(2);
-                let price = priceSquared.mul(new Decimal(10).pow(orcaTokenB.decimals - orcaTokenA.decimals));
-                const isATokenBase = Boolean(poolInfo.metadata?.isATokenBase);
-                if (!isATokenBase && price.gt(0)) {
-                    price = new Decimal(1).div(price);
-                }
-                return price;
-            };
-
-			const price64 = calcFromOffset(64);
-			const price80 = calcFromOffset(80);
-			const price64Num = price64.toNumber();
-			const price80Num = price80.toNumber();
-
-			let calculatedPrice: number | null = null;
-			const valid64 = isFinite(price64Num) && price64Num > 0 && price64Num < 1e12;
-			const valid80 = isFinite(price80Num) && price80Num > 0 && price80Num < 1e12;
-			if (valid64 && !valid80) {
-				calculatedPrice = price64Num;
-				this.logInfo(`Websocket: Using offset 64 price`, poolInfo.id);
-			} else if (valid80 && !valid64) {
-				calculatedPrice = price80Num;
-				this.logInfo(`Websocket: Using offset 80 price`, poolInfo.id);
-			} else if (valid64 && valid80) {
-				const last = this.lastPrices.get(poolInfo.id);
-				if (typeof last === 'number') {
-					calculatedPrice = Math.abs(price64Num - last) <= Math.abs(price80Num - last) ? price64Num : price80Num;
-					this.logInfo(`Websocket: Both offsets valid, selected closer to last`, poolInfo.id);
-				} else {
-					calculatedPrice = price64Num;
-					this.logInfo(`Websocket: Both offsets valid, defaulting to 64`, poolInfo.id);
-				}
-			} else {
-				this.logWarning(`Websocket: Neither offset produced valid price. 64=${price64Num}, 80=${price80Num} — skipping update`, poolInfo.id);
-			}
-
-			this.logInfo(`Manual calculation candidates: off64=${price64Num}, off80=${price80Num}, selected=${calculatedPrice ?? 'n/a'}`, poolInfo.id);
-            
-            if (calculatedPrice != null) {
-                this.emitIfChanged(poolInfo, calculatedPrice, callback);
+            const rawSqrt = parsed.sqrtPrice ?? parsed.sqrt_price;
+            if (!rawSqrt) {
+                this.logWarning('Parsed whirlpool missing sqrtPrice in websocket path', poolInfo.id);
+                return;
             }
+            const sqrtPriceX64 = new BN(rawSqrt.toString());
+            let priceDecimal = PriceMath.sqrtPriceX64ToPrice(sqrtPriceX64, orcaTokenA.decimals, orcaTokenB.decimals);
+            let calculatedPrice = priceDecimal.toNumber();
+            const isATokenBase = Boolean(poolInfo.metadata?.isATokenBase);
+            if (!isATokenBase && calculatedPrice !== 0) {
+                calculatedPrice = 1 / calculatedPrice;
+            }
+            this.emitIfChanged(poolInfo, calculatedPrice, callback);
+            return;
 
         } catch (error) {
             this.logError('Error handling websocket pool update', error, poolInfo.id);
